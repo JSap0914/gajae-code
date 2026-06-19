@@ -116,3 +116,58 @@ test("e2e: ask -> Telegram -> button tap -> reply -> resolved", async () => {
 	srv.stop();
 	await clientDone;
 }, 30000);
+
+test("interactive ask answered remotely via answer source (no RPC)", async () => {
+	// Mirrors what the notifications extension's AskAnswerSource does, against the
+	// real server: a pending interactive ask is registered repliable and resolved
+	// by a remote reply mapped to the chosen option label — proving asks can be
+	// answered remotely without RPC/unattended mode.
+	const stateRoot = `/tmp/notif-e2e-ans-${process.pid}-${Date.now()}`;
+	const srv = new NotificationServer("ans", "tok", stateRoot, true);
+
+	const pending = new Map<string, { resolve: (label: string | undefined) => void; options: string[] }>();
+	srv.onReply((_err, reply) => {
+		if (!reply) return;
+		const p = pending.get(reply.id);
+		if (!p) return;
+		pending.delete(reply.id);
+		const idx = Number(JSON.parse(reply.answerJson));
+		srv.resolveClient(reply.id, reply.answerJson, reply.idempotencyKey ?? undefined);
+		p.resolve(p.options[idx]);
+	});
+	const ep = await srv.start();
+
+	// emulate AskAnswerSource.awaitAnswer
+	const options = ["Yes", "No"];
+	const askId = "ask:interactive-1";
+	const answerPromise = new Promise<string | undefined>(resolve => {
+		pending.set(askId, { resolve, options });
+		srv.registerAsk(JSON.stringify({ id: askId, kind: "ask", sessionId: "ans", question: "Proceed?", options }), true);
+	});
+
+	// a raw client connects, sees the ask, replies with option index 0
+	const ws = new WebSocket(`${ep.url}/?token=tok`);
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve());
+		ws.addEventListener("error", () => reject(new Error("ws error")));
+	});
+	let resolvedBroadcast = false;
+	ws.addEventListener("message", ev => {
+		const msg = JSON.parse(String(ev.data)) as { type: string; id?: string; kind?: string };
+		if (msg.type === "action_needed" && msg.kind === "ask" && msg.id === askId) {
+			ws.send(JSON.stringify({ type: "reply", id: askId, answer: 0, token: "tok" }));
+		} else if (msg.type === "action_resolved" && msg.id === askId) {
+			resolvedBroadcast = true;
+		}
+	});
+
+	const answer = await Promise.race([
+		answerPromise,
+		new Promise<string | undefined>((_, rej) => setTimeout(() => rej(new Error("answer timeout")), 5000)),
+	]);
+	expect(answer).toBe("Yes");
+	await waitFor(() => resolvedBroadcast, 3000, "action_resolved broadcast");
+
+	ws.close();
+	srv.stop();
+}, 30000);
