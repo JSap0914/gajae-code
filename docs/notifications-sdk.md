@@ -169,3 +169,22 @@ ws.on("message", (data) => {
 
 Swap `ws` for a Telegram bot's long-poll loop, a Discord gateway client, or a
 Slack socket-mode app — the contract above is all you implement.
+
+## Bundled Telegram reference CLI
+
+A runnable example client ships with the repo. Start a session with notifications
+enabled, message your bot once, then bridge it:
+
+```sh
+# 1. in your repo, run a session (interactive or rpc) with notifications on
+GJC_NOTIFICATIONS=1 gjc
+
+# 2. in another terminal, bridge that session's endpoint to your Telegram bot
+bun run packages/coding-agent/src/notifications/telegram-cli.ts --bot-token "$BOT_TOKEN"
+#   --chat-id is auto-resolved (message the bot first); the newest endpoint file
+#   under .gjc/state/notifications/ is used unless --session-id/--endpoint-file is given.
+```
+
+The bot then DMs you each `action_needed` (ask questions get inline-keyboard
+buttons; idle pings are informational), and your tap / reply answers the ask in
+the session. Copy `telegram-reference.ts` as the template for Discord/Slack.
