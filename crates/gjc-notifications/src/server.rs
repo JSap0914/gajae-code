@@ -34,28 +34,34 @@ use tokio_tungstenite::tungstenite::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	actions::{ActionRegistry, ReplyOutcome},
+	actions::{ActionRegistry, ReplyClassification, ReplyOutcome},
 	discovery::EndpointRecord,
-	protocol::{ActionNeeded, ClientMessage, ReplyAnswer, ReplyRejected, ServerMessage},
+	protocol::{
+		ActionNeeded, ClientMessage, RejectReason, Reply, ReplyAnswer, ReplyRejected, ServerMessage,
+	},
 };
 
 /// Configuration for a per-session notification server.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
 	/// The session this endpoint belongs to.
-	pub session_id:         String,
+	pub session_id: String,
 	/// The per-session token clients must present (as `?token=` on connect).
-	pub token:              String,
+	pub token: String,
 	/// Bind host. Defaults to loopback via [`ServerConfig::new`].
-	pub host:               IpAddr,
+	pub host: IpAddr,
 	/// Bind port. `0` selects an ephemeral port; the bound port is read back.
-	pub port:               u16,
+	pub port: u16,
 	/// Whether an unattended/RPC gate resolver is available for ask round-trips.
 	/// When `false`, asks are notify-only and replies are rejected.
 	pub resolver_available: bool,
 	/// Optional GJC state root. When set, the server writes/removes the endpoint
 	/// discovery file at `<state_root>/notifications/<session_id>.json`.
-	pub state_root:         Option<PathBuf>,
+	pub state_root: Option<PathBuf>,
+	/// When `true`, accepted client replies are forwarded to the host (via
+	/// [`ServerHandle::take_reply_receiver`]) instead of resolving internally, so
+	/// the host resolves the real gate then calls [`ServerHandle::resolve_client`].
+	pub forward_replies: bool,
 }
 
 impl ServerConfig {
@@ -63,12 +69,13 @@ impl ServerConfig {
 	#[must_use]
 	pub fn new(session_id: impl Into<String>, token: impl Into<String>) -> Self {
 		Self {
-			session_id:         session_id.into(),
-			token:              token.into(),
-			host:               IpAddr::V4(Ipv4Addr::LOCALHOST),
-			port:               0,
+			session_id: session_id.into(),
+			token: token.into(),
+			host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+			port: 0,
 			resolver_available: true,
-			state_root:         None,
+			state_root: None,
+			forward_replies: false,
 		}
 	}
 }
@@ -76,22 +83,25 @@ impl ServerConfig {
 /// Shared server state behind the handle and every connection task.
 #[derive(Debug)]
 struct ServerState {
-	token:              String,
-	registry:           Mutex<ActionRegistry>,
-	tx:                 broadcast::Sender<ServerMessage>,
+	token: String,
+	registry: Mutex<ActionRegistry>,
+	tx: broadcast::Sender<ServerMessage>,
 	resolver_available: AtomicBool,
+	/// Present in forward mode: accepted replies are sent here for the host.
+	reply_tx: Option<tokio::sync::mpsc::UnboundedSender<Reply>>,
 }
 
 /// Handle to a running server. Dropping it does not stop the server; call
 /// [`ServerHandle::stop`] (idempotent) for deterministic shutdown.
 #[derive(Debug)]
 pub struct ServerHandle {
-	addr:        SocketAddr,
-	state:       Arc<ServerState>,
-	cancel:      CancellationToken,
+	addr: SocketAddr,
+	state: Arc<ServerState>,
+	cancel: CancellationToken,
 	accept_task: tokio::task::JoinHandle<()>,
-	session_id:  String,
-	state_root:  Option<PathBuf>,
+	session_id: String,
+	state_root: Option<PathBuf>,
+	reply_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Reply>>>,
 }
 
 impl ServerHandle {
@@ -135,6 +145,43 @@ impl ServerHandle {
 		if let Some(resolved) = resolved {
 			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
 		}
+	}
+
+	/// Take the receiver of accepted client replies (forward mode only).
+	///
+	/// Returns the receiver exactly once; subsequent calls return `None`. The host
+	/// drains it, resolves the real gate per reply, then calls
+	/// [`ServerHandle::resolve_client`] (or [`ServerHandle::reject`] on failure).
+	#[must_use]
+	pub fn take_reply_receiver(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Reply>> {
+		self.reply_rx.lock().take()
+	}
+
+	/// Resolve a pending action as answered by a remote client, after the host has
+	/// resolved the real gate. Broadcasts `action_resolved`; no-op if already terminal.
+	pub fn resolve_client(
+		&self,
+		id: &str,
+		answer: Option<ReplyAnswer>,
+		idempotency_key: Option<String>,
+	) {
+		let resolved = self
+			.state
+			.registry
+			.lock()
+			.resolve_client(id, answer, idempotency_key);
+		if let Some(resolved) = resolved {
+			let _ = self.state.tx.send(ServerMessage::ActionResolved(resolved));
+		}
+	}
+
+	/// Reject a forwarded reply after the host failed to resolve its gate.
+	/// Broadcasts `reply_rejected` for the action id; the action stays pending.
+	pub fn reject(&self, id: &str, reason: RejectReason) {
+		let _ = self
+			.state
+			.tx
+			.send(ServerMessage::ReplyRejected(ReplyRejected { id: id.to_owned(), reason }));
 	}
 
 	/// Update whether the unattended gate resolver is currently available.
@@ -192,11 +239,19 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		crate::discovery::write_endpoint(state_root, &record)?;
 	}
 
+	let (reply_tx, reply_rx) = if config.forward_replies {
+		let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+		(Some(tx), Some(rx))
+	} else {
+		(None, None)
+	};
+
 	let state = Arc::new(ServerState {
 		token: config.token,
 		registry: Mutex::new(ActionRegistry::new()),
 		tx,
 		resolver_available: AtomicBool::new(config.resolver_available),
+		reply_tx,
 	});
 	let cancel = CancellationToken::new();
 	let accept_task = tokio::spawn(accept_loop(listener, Arc::clone(&state), cancel.clone()));
@@ -207,6 +262,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		accept_task,
 		session_id: config.session_id,
 		state_root: config.state_root,
+		reply_rx: Mutex::new(reply_rx),
 	})
 }
 
@@ -303,6 +359,25 @@ where
 
 	let authorized = tokens_match(&reply.token, &state.token);
 	let resolver = state.resolver_available.load(Ordering::SeqCst);
+
+	// Forward mode: accepted replies go to the host (which resolves the real gate
+	// and calls resolve_client); only immediate rejections are answered here.
+	if let Some(reply_tx) = &state.reply_tx {
+		let classification = state
+			.registry
+			.lock()
+			.classify_reply(&reply, authorized, resolver);
+		return match classification {
+			ReplyClassification::Forward => reply_tx.send(reply).is_ok(),
+			ReplyClassification::Duplicate => true,
+			ReplyClassification::Reject(reason) => {
+				send_msg(write, &ServerMessage::ReplyRejected(ReplyRejected { id: reply.id, reason }))
+					.await
+					.is_ok()
+			},
+		};
+	}
+
 	let outcome = state
 		.registry
 		.lock()
@@ -365,12 +440,12 @@ mod tests {
 
 	fn ask(id: &str) -> ActionNeeded {
 		ActionNeeded {
-			id:         id.into(),
-			kind:       ActionKind::Ask,
+			id: id.into(),
+			kind: ActionKind::Ask,
 			session_id: "s".into(),
-			question:   Some("Proceed?".into()),
-			options:    Some(vec!["Yes".into(), "No".into()]),
-			summary:    None,
+			question: Some("Proceed?".into()),
+			options: Some(vec!["Yes".into(), "No".into()]),
+			summary: None,
 		}
 	}
 
@@ -429,9 +504,9 @@ mod tests {
 		);
 
 		let reply = Reply {
-			id:              "a1".into(),
-			answer:          ReplyAnswer::Index(0),
-			token:           "secret".into(),
+			id: "a1".into(),
+			answer: ReplyAnswer::Index(0),
+			token: "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
@@ -456,9 +531,9 @@ mod tests {
 		wait_for_clients(&handle, 1).await;
 
 		let reply = Reply {
-			id:              "ghost".into(),
-			answer:          ReplyAnswer::Index(0),
-			token:           "secret".into(),
+			id: "ghost".into(),
+			answer: ReplyAnswer::Index(0),
+			token: "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
@@ -513,6 +588,69 @@ mod tests {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
 		handle.stop();
 		handle.stop();
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn forward_mode_routes_reply_to_host_then_resolves() {
+		let mut config = ServerConfig::new("s", "secret");
+		config.forward_replies = true;
+		let handle = start(config).await.unwrap();
+		let mut rx = handle.take_reply_receiver().expect("forward receiver");
+		assert!(handle.take_reply_receiver().is_none(), "receiver is take-once");
+
+		let mut ws = connect(&handle, "secret").await;
+		wait_for_clients(&handle, 1).await;
+		handle.register_ask(ask("a1"), true);
+		let _needed = next_server_msg(&mut ws).await;
+
+		let reply = Reply {
+			id: "a1".into(),
+			answer: ReplyAnswer::Index(1),
+			token: "secret".into(),
+			idempotency_key: None,
+		};
+		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
+			.await
+			.unwrap();
+
+		let fwd = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+			.await
+			.expect("forward timeout")
+			.expect("reply forwarded");
+		assert_eq!(fwd.id, "a1");
+		assert_eq!(fwd.answer, ReplyAnswer::Index(1));
+
+		handle.resolve_client("a1", Some(ReplyAnswer::Index(1)), None);
+		let resolved = next_server_msg(&mut ws).await;
+		assert!(
+			matches!(resolved, ServerMessage::ActionResolved(r) if r.id == "a1" && r.resolved_by == crate::protocol::ResolvedBy::Client)
+		);
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn forward_mode_rejects_unknown_action_without_host() {
+		let mut config = ServerConfig::new("s", "secret");
+		config.forward_replies = true;
+		let handle = start(config).await.unwrap();
+		let _rx = handle.take_reply_receiver();
+		let mut ws = connect(&handle, "secret").await;
+		wait_for_clients(&handle, 1).await;
+
+		let reply = Reply {
+			id: "ghost".into(),
+			answer: ReplyAnswer::Index(0),
+			token: "secret".into(),
+			idempotency_key: None,
+		};
+		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
+			.await
+			.unwrap();
+		let rejected = next_server_msg(&mut ws).await;
+		assert!(
+			matches!(rejected, ServerMessage::ReplyRejected(r) if r.id == "ghost" && r.reason == crate::protocol::RejectReason::UnknownAction)
+		);
 		handle.stop();
 	}
 
