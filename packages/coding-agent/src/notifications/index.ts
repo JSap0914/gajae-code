@@ -73,7 +73,10 @@ function mapAnswerToLabel(answerJson: string, options: string[]): string | undef
 }
 
 /** Map a client answer to the workflow-gate answer shape (unattended mode). */
-function mapAnswerToGate(answerJson: string, options: string[]): { selected: string[]; other?: boolean; custom?: string } {
+function mapAnswerToGate(
+	answerJson: string,
+	options: string[],
+): { selected: string[]; other?: boolean; custom?: string } {
 	const answer = parseAnswer(answerJson);
 	if (typeof answer === "number") {
 		const label = options[answer];
@@ -220,7 +223,12 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		rt.notifiedIdleTurns.add(key);
 		try {
 			rt.server.noteIdle(
-				JSON.stringify({ id: `idle:${key}`, kind: "idle", sessionId: id, summary: summaryFromMessage(event.message) }),
+				JSON.stringify({
+					id: `idle:${key}`,
+					kind: "idle",
+					sessionId: id,
+					summary: summaryFromMessage(event.message),
+				}),
 			);
 		} catch (e) {
 			logger.warn(`notifications: noteIdle failed: ${String(e)}`);

@@ -142,7 +142,10 @@ test("interactive ask answered remotely via answer source (no RPC)", async () =>
 	const askId = "ask:interactive-1";
 	const answerPromise = new Promise<string | undefined>(resolve => {
 		pending.set(askId, { resolve, options });
-		srv.registerAsk(JSON.stringify({ id: askId, kind: "ask", sessionId: "ans", question: "Proceed?", options }), true);
+		srv.registerAsk(
+			JSON.stringify({ id: askId, kind: "ask", sessionId: "ans", question: "Proceed?", options }),
+			true,
+		);
 	});
 
 	// a raw client connects, sees the ask, replies with option index 0
