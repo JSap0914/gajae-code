@@ -18,9 +18,9 @@ pub mod protocol;
 pub mod server;
 
 pub use actions::{ActionRegistry, ReplyOutcome};
+pub use discovery::{EndpointRecord, clean_stale, endpoint_path, read_endpoint, write_endpoint};
 pub use protocol::{
-    ActionKind, ActionNeeded, ActionResolved, AnswerSelector, ClientMessage, RejectReason, Reply,
-    ReplyAnswer, ReplyRejected, ResolvedBy, ServerMessage,
+	ActionKind, ActionNeeded, ActionResolved, AnswerSelector, ClientMessage, RejectReason, Reply,
+	ReplyAnswer, ReplyRejected, ResolvedBy, ServerMessage,
 };
 pub use server::{ServerConfig, ServerHandle, start};
-pub use discovery::{EndpointRecord, clean_stale, endpoint_path, read_endpoint, write_endpoint};
