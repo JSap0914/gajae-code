@@ -2459,6 +2459,7 @@ dependencies = [
  "ast-grep-core",
  "clap",
  "dashmap",
+ "gjc-notifications",
  "globset",
  "grep-matcher",
  "grep-regex",
