@@ -1,0 +1,23 @@
+[package]
+name = "gjc-notifications"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+# Pure domain core (protocol + action lifecycle). The N-API/WS server layers are
+# added in later stories; keeping this an rlib makes the core independently
+# unit-testable without native build tooling.
+crate-type = ["rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

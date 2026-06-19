@@ -1254,6 +1254,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gjc-notifications"
+version = "0.6.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2330,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "pi-ast"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -2398,7 +2406,7 @@ dependencies = [
 
 [[package]]
 name = "pi-iso"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "libc",
@@ -2410,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "pi-natives"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2456,7 +2464,7 @@ dependencies = [
 
 [[package]]
 name = "pi-shell"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "brush-builtins",
