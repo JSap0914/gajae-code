@@ -13,6 +13,7 @@
 //! without native build tooling or sockets.
 
 pub mod actions;
+pub mod discovery;
 pub mod protocol;
 pub mod server;
 
@@ -22,3 +23,4 @@ pub use protocol::{
     ReplyAnswer, ReplyRejected, ResolvedBy, ServerMessage,
 };
 pub use server::{ServerConfig, ServerHandle, start};
+pub use discovery::{EndpointRecord, clean_stale, endpoint_path, read_endpoint, write_endpoint};

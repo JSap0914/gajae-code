@@ -12,6 +12,7 @@
 //!   per-connection tasks and may be called any number of times.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::actions::{ActionRegistry, ReplyOutcome};
 use crate::protocol::{ActionNeeded, ClientMessage, ReplyAnswer, ReplyRejected, ServerMessage};
+use crate::discovery::EndpointRecord;
 
 /// Configuration for a per-session notification server.
 #[derive(Debug, Clone)]
@@ -41,6 +43,9 @@ pub struct ServerConfig {
     /// Whether an unattended/RPC gate resolver is available for ask round-trips.
     /// When `false`, asks are notify-only and replies are rejected.
     pub resolver_available: bool,
+    /// Optional GJC state root. When set, the server writes/removes the endpoint
+    /// discovery file at `<state_root>/notifications/<session_id>.json`.
+    pub state_root: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -53,6 +58,7 @@ impl ServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             resolver_available: true,
+            state_root: None,
         }
     }
 }
@@ -74,6 +80,8 @@ pub struct ServerHandle {
     state: Arc<ServerState>,
     cancel: CancellationToken,
     accept_task: tokio::task::JoinHandle<()>,
+    session_id: String,
+    state_root: Option<PathBuf>,
 }
 
 impl ServerHandle {
@@ -131,6 +139,9 @@ impl ServerHandle {
     pub fn stop(&self) {
         self.cancel.cancel();
         self.accept_task.abort();
+        if let Some(root) = self.state_root.as_deref() {
+            let _ = crate::discovery::remove_endpoint(root, &self.session_id);
+        }
     }
 }
 
@@ -153,6 +164,17 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
     let listener = TcpListener::bind(SocketAddr::new(config.host, config.port)).await?;
     let addr = listener.local_addr()?;
     let (tx, _rx) = broadcast::channel(256);
+
+    if let Some(state_root) = config.state_root.as_deref() {
+        let record = EndpointRecord::new(
+            config.session_id.as_str(),
+            &addr.ip().to_string(),
+            addr.port(),
+            config.token.as_str(),
+        );
+        crate::discovery::write_endpoint(state_root, &record)?;
+    }
+
     let state = Arc::new(ServerState {
         token: config.token,
         registry: Mutex::new(ActionRegistry::new()),
@@ -161,7 +183,14 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
     });
     let cancel = CancellationToken::new();
     let accept_task = tokio::spawn(accept_loop(listener, Arc::clone(&state), cancel.clone()));
-    Ok(ServerHandle { addr, state, cancel, accept_task })
+    Ok(ServerHandle {
+        addr,
+        state,
+        cancel,
+        accept_task,
+        session_id: config.session_id,
+        state_root: config.state_root,
+    })
 }
 
 async fn accept_loop(listener: TcpListener, state: Arc<ServerState>, cancel: CancellationToken) {
@@ -443,6 +472,30 @@ mod tests {
         handle.stop();
         handle.stop();
         handle.stop();
+    }
+
+    #[tokio::test]
+    async fn writes_and_removes_endpoint_discovery_file() {
+        let root = std::env::temp_dir().join(format!(
+            "gjc-notif-srv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut config = ServerConfig::new("sess-disc", "secret");
+        config.state_root = Some(root.clone());
+        let handle = start(config).await.unwrap();
+
+        let path = crate::discovery::endpoint_path(&root, "sess-disc");
+        let record = crate::discovery::read_endpoint(&path).expect("endpoint file written");
+        assert_eq!(record.port, handle.addr().port());
+        assert_eq!(record.token, "secret");
+        assert!(record.url.starts_with("ws://127.0.0.1:"));
+
+        handle.stop();
+        assert!(crate::discovery::read_endpoint(&path).is_none(), "endpoint removed on stop");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     async fn wait_for_clients(handle: &ServerHandle, n: usize) {

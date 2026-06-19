@@ -1270,6 +1270,7 @@ name = "gjc-notifications"
 version = "0.6.1"
 dependencies = [
  "futures-util",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",
