@@ -28,7 +28,8 @@ pub enum ReplyOutcome {
 pub enum ReplyClassification {
 	/// Accepted at the WS layer; hand to the host to resolve the real gate.
 	Forward,
-	/// An idempotent retry of an already-accepted reply; re-ack, do not re-forward.
+	/// An idempotent retry of an already-accepted reply; re-ack, do not
+	/// re-forward.
 	Duplicate,
 	/// Reject immediately with this reason (no host involvement).
 	Reject(RejectReason),
@@ -44,15 +45,15 @@ struct PendingAction {
 /// rejection.
 #[derive(Debug, Clone)]
 struct ResolvedRecord {
-	answer: Option<ReplyAnswer>,
+	answer:          Option<ReplyAnswer>,
 	idempotency_key: Option<String>,
 }
 
 /// Tracks action lifecycle for a single session.
 #[derive(Debug, Default)]
 pub struct ActionRegistry {
-	pending: HashMap<String, PendingAction>,
-	resolved: HashMap<String, ResolvedRecord>,
+	pending:      HashMap<String, PendingAction>,
+	resolved:     HashMap<String, ResolvedRecord>,
 	/// The single currently-pending `ask`, replayed to clients that connect
 	/// late. Idle pings are intentionally ephemeral and never buffered.
 	buffered_ask: Option<ActionNeeded>,
@@ -165,8 +166,9 @@ impl ActionRegistry {
 
 	/// Classify an inbound reply **without mutating** state.
 	///
-	/// Used by the host-forwarding server mode: a [`ReplyClassification::Forward`]
-	/// reply should be handed to the host (which resolves the real gate and then
+	/// Used by the host-forwarding server mode: a
+	/// [`ReplyClassification::Forward`] reply should be handed to the host
+	/// (which resolves the real gate and then
 	/// calls [`ActionRegistry::resolve_client`]); other variants are answered
 	/// immediately without involving the host.
 	#[must_use]
@@ -202,9 +204,9 @@ impl ActionRegistry {
 
 	/// Resolve a pending action as answered by a remote client.
 	///
-	/// Called by the host **after** it has resolved the real workflow gate, so the
-	/// broadcast `action_resolved` reflects a genuine resolution (never a false one).
-	/// Returns `None` if the action was already terminal.
+	/// Called by the host **after** it has resolved the real workflow gate, so
+	/// the broadcast `action_resolved` reflects a genuine resolution (never a
+	/// false one). Returns `None` if the action was already terminal.
 	pub fn resolve_client(
 		&mut self,
 		id: &str,
@@ -243,23 +245,23 @@ mod tests {
 
 	fn ask(id: &str) -> ActionNeeded {
 		ActionNeeded {
-			id: id.into(),
-			kind: ActionKind::Ask,
+			id:         id.into(),
+			kind:       ActionKind::Ask,
 			session_id: "s".into(),
-			question: Some("?".into()),
-			options: Some(vec!["Yes".into(), "No".into()]),
-			summary: None,
+			question:   Some("?".into()),
+			options:    Some(vec!["Yes".into(), "No".into()]),
+			summary:    None,
 		}
 	}
 
 	fn idle(id: &str) -> ActionNeeded {
 		ActionNeeded {
-			id: id.into(),
-			kind: ActionKind::Idle,
+			id:         id.into(),
+			kind:       ActionKind::Idle,
 			session_id: "s".into(),
-			question: None,
-			options: None,
-			summary: Some("idle".into()),
+			question:   None,
+			options:    None,
+			summary:    Some("idle".into()),
 		}
 	}
 
@@ -348,9 +350,9 @@ mod tests {
 		let mut reg = ActionRegistry::new();
 		reg.register_ask(ask("a1"), true);
 		let r1 = Reply {
-			id: "a1".into(),
-			answer: ReplyAnswer::Index(0),
-			token: "t".into(),
+			id:              "a1".into(),
+			answer:          ReplyAnswer::Index(0),
+			token:           "t".into(),
 			idempotency_key: Some("k1".into()),
 		};
 		assert!(matches!(reg.apply_reply(&r1, true, true), ReplyOutcome::Resolved(_)));
@@ -363,15 +365,15 @@ mod tests {
 		let mut reg = ActionRegistry::new();
 		reg.register_ask(ask("a1"), true);
 		let r1 = Reply {
-			id: "a1".into(),
-			answer: ReplyAnswer::Index(0),
-			token: "t".into(),
+			id:              "a1".into(),
+			answer:          ReplyAnswer::Index(0),
+			token:           "t".into(),
 			idempotency_key: Some("k1".into()),
 		};
 		let r2 = Reply {
-			id: "a1".into(),
-			answer: ReplyAnswer::Index(1),
-			token: "t".into(),
+			id:              "a1".into(),
+			answer:          ReplyAnswer::Index(1),
+			token:           "t".into(),
 			idempotency_key: Some("k1".into()),
 		};
 		assert!(matches!(reg.apply_reply(&r1, true, true), ReplyOutcome::Resolved(_)));

@@ -45,23 +45,24 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
 	/// The session this endpoint belongs to.
-	pub session_id: String,
+	pub session_id:         String,
 	/// The per-session token clients must present (as `?token=` on connect).
-	pub token: String,
+	pub token:              String,
 	/// Bind host. Defaults to loopback via [`ServerConfig::new`].
-	pub host: IpAddr,
+	pub host:               IpAddr,
 	/// Bind port. `0` selects an ephemeral port; the bound port is read back.
-	pub port: u16,
+	pub port:               u16,
 	/// Whether an unattended/RPC gate resolver is available for ask round-trips.
 	/// When `false`, asks are notify-only and replies are rejected.
 	pub resolver_available: bool,
 	/// Optional GJC state root. When set, the server writes/removes the endpoint
 	/// discovery file at `<state_root>/notifications/<session_id>.json`.
-	pub state_root: Option<PathBuf>,
+	pub state_root:         Option<PathBuf>,
 	/// When `true`, accepted client replies are forwarded to the host (via
-	/// [`ServerHandle::take_reply_receiver`]) instead of resolving internally, so
-	/// the host resolves the real gate then calls [`ServerHandle::resolve_client`].
-	pub forward_replies: bool,
+	/// [`ServerHandle::take_reply_receiver`]) instead of resolving internally,
+	/// so the host resolves the real gate then calls
+	/// [`ServerHandle::resolve_client`].
+	pub forward_replies:    bool,
 }
 
 impl ServerConfig {
@@ -69,13 +70,13 @@ impl ServerConfig {
 	#[must_use]
 	pub fn new(session_id: impl Into<String>, token: impl Into<String>) -> Self {
 		Self {
-			session_id: session_id.into(),
-			token: token.into(),
-			host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-			port: 0,
+			session_id:         session_id.into(),
+			token:              token.into(),
+			host:               IpAddr::V4(Ipv4Addr::LOCALHOST),
+			port:               0,
 			resolver_available: true,
-			state_root: None,
-			forward_replies: false,
+			state_root:         None,
+			forward_replies:    false,
 		}
 	}
 }
@@ -83,25 +84,25 @@ impl ServerConfig {
 /// Shared server state behind the handle and every connection task.
 #[derive(Debug)]
 struct ServerState {
-	token: String,
-	registry: Mutex<ActionRegistry>,
-	tx: broadcast::Sender<ServerMessage>,
+	token:              String,
+	registry:           Mutex<ActionRegistry>,
+	tx:                 broadcast::Sender<ServerMessage>,
 	resolver_available: AtomicBool,
 	/// Present in forward mode: accepted replies are sent here for the host.
-	reply_tx: Option<tokio::sync::mpsc::UnboundedSender<Reply>>,
+	reply_tx:           Option<tokio::sync::mpsc::UnboundedSender<Reply>>,
 }
 
 /// Handle to a running server. Dropping it does not stop the server; call
 /// [`ServerHandle::stop`] (idempotent) for deterministic shutdown.
 #[derive(Debug)]
 pub struct ServerHandle {
-	addr: SocketAddr,
-	state: Arc<ServerState>,
-	cancel: CancellationToken,
+	addr:        SocketAddr,
+	state:       Arc<ServerState>,
+	cancel:      CancellationToken,
 	accept_task: tokio::task::JoinHandle<()>,
-	session_id: String,
-	state_root: Option<PathBuf>,
-	reply_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Reply>>>,
+	session_id:  String,
+	state_root:  Option<PathBuf>,
+	reply_rx:    Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Reply>>>,
 }
 
 impl ServerHandle {
@@ -149,16 +150,18 @@ impl ServerHandle {
 
 	/// Take the receiver of accepted client replies (forward mode only).
 	///
-	/// Returns the receiver exactly once; subsequent calls return `None`. The host
-	/// drains it, resolves the real gate per reply, then calls
-	/// [`ServerHandle::resolve_client`] (or [`ServerHandle::reject`] on failure).
+	/// Returns the receiver exactly once; subsequent calls return `None`. The
+	/// host drains it, resolves the real gate per reply, then calls
+	/// [`ServerHandle::resolve_client`] (or [`ServerHandle::reject`] on
+	/// failure).
 	#[must_use]
 	pub fn take_reply_receiver(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Reply>> {
 		self.reply_rx.lock().take()
 	}
 
-	/// Resolve a pending action as answered by a remote client, after the host has
-	/// resolved the real gate. Broadcasts `action_resolved`; no-op if already terminal.
+	/// Resolve a pending action as answered by a remote client, after the host
+	/// has resolved the real gate. Broadcasts `action_resolved`; no-op if
+	/// already terminal.
 	pub fn resolve_client(
 		&self,
 		id: &str,
@@ -440,12 +443,12 @@ mod tests {
 
 	fn ask(id: &str) -> ActionNeeded {
 		ActionNeeded {
-			id: id.into(),
-			kind: ActionKind::Ask,
+			id:         id.into(),
+			kind:       ActionKind::Ask,
 			session_id: "s".into(),
-			question: Some("Proceed?".into()),
-			options: Some(vec!["Yes".into(), "No".into()]),
-			summary: None,
+			question:   Some("Proceed?".into()),
+			options:    Some(vec!["Yes".into(), "No".into()]),
+			summary:    None,
 		}
 	}
 
@@ -504,9 +507,9 @@ mod tests {
 		);
 
 		let reply = Reply {
-			id: "a1".into(),
-			answer: ReplyAnswer::Index(0),
-			token: "secret".into(),
+			id:              "a1".into(),
+			answer:          ReplyAnswer::Index(0),
+			token:           "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
@@ -531,9 +534,9 @@ mod tests {
 		wait_for_clients(&handle, 1).await;
 
 		let reply = Reply {
-			id: "ghost".into(),
-			answer: ReplyAnswer::Index(0),
-			token: "secret".into(),
+			id:              "ghost".into(),
+			answer:          ReplyAnswer::Index(0),
+			token:           "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
@@ -605,9 +608,9 @@ mod tests {
 		let _needed = next_server_msg(&mut ws).await;
 
 		let reply = Reply {
-			id: "a1".into(),
-			answer: ReplyAnswer::Index(1),
-			token: "secret".into(),
+			id:              "a1".into(),
+			answer:          ReplyAnswer::Index(1),
+			token:           "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))
@@ -639,9 +642,9 @@ mod tests {
 		wait_for_clients(&handle, 1).await;
 
 		let reply = Reply {
-			id: "ghost".into(),
-			answer: ReplyAnswer::Index(0),
-			token: "secret".into(),
+			id:              "ghost".into(),
+			answer:          ReplyAnswer::Index(0),
+			token:           "secret".into(),
 			idempotency_key: None,
 		};
 		ws.send(Message::Text(serde_json::to_string(&ClientMessage::Reply(reply)).unwrap()))

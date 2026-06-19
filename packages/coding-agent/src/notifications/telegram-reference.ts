@@ -54,7 +54,9 @@ export function buildActionMessage(action: {
 	const text = `❓ ${action.question ?? "Question"}`;
 	const options = action.options ?? [];
 	if (options.length === 0) return { text: `${text}\n\n(reply with text)` };
-	const inline_keyboard = options.map((label, i) => [{ text: label, callback_data: encodeCallbackData(action.id, i) }]);
+	const inline_keyboard = options.map((label, i) => [
+		{ text: label, callback_data: encodeCallbackData(action.id, i) },
+	]);
 	return { text, inline_keyboard };
 }
 
