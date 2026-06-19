@@ -14,9 +14,11 @@
 
 pub mod actions;
 pub mod protocol;
+pub mod server;
 
 pub use actions::{ActionRegistry, ReplyOutcome};
 pub use protocol::{
     ActionKind, ActionNeeded, ActionResolved, AnswerSelector, ClientMessage, RejectReason, Reply,
     ReplyAnswer, ReplyRejected, ResolvedBy, ServerMessage,
 };
+pub use server::{ServerConfig, ServerHandle, start};
