@@ -29,6 +29,36 @@ interface SessionRuntime {
 	notifiedIdleTurns: Set<string>;
 	/** toolCallId -> action ids registered for that ask call. */
 	pendingByToolCall: Map<string, string[]>;
+	/** Unattended/RPC mode: remote replies resolve the real gate. */
+	unattended: boolean;
+	/** gate_id -> option labels, captured at gate emission for answer mapping. */
+	gateOptions: Map<string, string[]>;
+}
+
+/** Map a client answer (JSON `ReplyAnswer`) to the workflow-gate answer shape. */
+function mapAnswerToGate(answerJson: string, options: string[]): { selected: string[]; other?: boolean; custom?: string } {
+	let answer: unknown;
+	try {
+		answer = JSON.parse(answerJson);
+	} catch {
+		answer = answerJson;
+	}
+	if (typeof answer === "number") {
+		const label = options[answer];
+		return label === undefined ? { selected: [], other: true, custom: String(answer) } : { selected: [label] };
+	}
+	if (typeof answer === "string") {
+		return options.includes(answer) ? { selected: [answer] } : { selected: [], other: true, custom: answer };
+	}
+	if (answer && typeof answer === "object") {
+		const obj = answer as { selected?: unknown; custom?: unknown };
+		const selected = Array.isArray(obj.selected)
+			? obj.selected.map(s => (typeof s === "number" ? (options[s] ?? String(s)) : String(s)))
+			: [];
+		const custom = typeof obj.custom === "string" ? obj.custom : undefined;
+		return { selected, other: custom !== undefined, custom };
+	}
+	return { selected: [] };
 }
 
 export function notificationsEnabled(): boolean {
@@ -49,12 +79,34 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		if (runtimes.has(id)) return;
 
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
-		// Interactive/TUI: no unattended gate resolver here -> notify-only.
-		const server = new NotificationServer(id, resolveToken(), stateRoot, false);
+		const gate = ctx.workflowGate;
+		const unattended =
+			gate?.isUnattended?.() === true &&
+			typeof gate.onGateEmitted === "function" &&
+			typeof gate.resolveGate === "function";
+		const gateOptions = new Map<string, string[]>();
+
+		// Resolver is available only in unattended/RPC mode; TUI is notify-only.
+		const server = new NotificationServer(id, resolveToken(), stateRoot, unattended);
+
 		server.onReply((err, reply) => {
 			if (err || !reply) return;
-			// No in-process gate resolver in this context: reject remote answers
-			// rather than emitting a false action_resolved.
+			if (unattended && gate?.resolveGate) {
+				// Resolve the REAL workflow gate, then confirm so action_resolved is genuine.
+				const options = gateOptions.get(reply.id) ?? [];
+				const answer = mapAnswerToGate(reply.answerJson, options);
+				gate
+					.resolveGate({ gate_id: reply.id, answer, idempotency_key: reply.idempotencyKey ?? undefined })
+					.then(() => server.resolveClient(reply.id, reply.answerJson, reply.idempotencyKey ?? undefined))
+					.catch(e => {
+						logger.warn(`notifications: resolveGate failed: ${String(e)}`);
+						try {
+							server.reject(reply.id, "invalid_answer");
+						} catch {}
+					});
+				return;
+			}
+			// No resolver: reject rather than emitting a false action_resolved.
 			try {
 				server.reject(reply.id, "resolver_unavailable");
 			} catch (e) {
@@ -64,8 +116,35 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 
 		try {
 			const endpoint = await server.start();
-			runtimes.set(id, { server, notifiedIdleTurns: new Set(), pendingByToolCall: new Map() });
-			logger.info(`notifications: serving session ${id} at ${endpoint.url}`);
+			runtimes.set(id, {
+				server,
+				notifiedIdleTurns: new Set(),
+				pendingByToolCall: new Map(),
+				unattended,
+				gateOptions,
+			});
+			logger.info(`notifications: serving session ${id} at ${endpoint.url} (unattended=${unattended})`);
+
+			// Unattended: a real ask emits a workflow gate; register it repliable by gate_id.
+			if (unattended && gate?.onGateEmitted) {
+				gate.onGateEmitted(g => {
+					const options = (g.options ?? []).map(o => String((o as { label?: unknown }).label ?? ""));
+					gateOptions.set(g.gate_id, options);
+					const promptCtx = g.context as { prompt?: unknown; title?: unknown } | undefined;
+					const question =
+						(typeof promptCtx?.prompt === "string" && promptCtx.prompt) ||
+						(typeof promptCtx?.title === "string" && promptCtx.title) ||
+						"Question";
+					try {
+						server.registerAsk(
+							JSON.stringify({ id: g.gate_id, kind: "ask", sessionId: id, question, options }),
+							true,
+						);
+					} catch (e) {
+						logger.warn(`notifications: registerAsk (gate) failed: ${String(e)}`);
+					}
+				});
+			}
 		} catch (e) {
 			logger.warn(`notifications: failed to start server: ${String(e)}`);
 		}
@@ -75,6 +154,8 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		if (event.toolName !== "ask") return;
 		const rt = runtimes.get(sessionId(ctx));
 		if (!rt) return;
+		// Unattended mode registers asks via onGateEmitted (real gate_id); skip here.
+		if (rt.unattended) return;
 		const asks = asksFromAskInput(event.toolCallId, (event as { input?: unknown }).input);
 		const ids: string[] = [];
 		for (const ask of asks) {
@@ -95,6 +176,7 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		}
 		if (ids.length > 0) rt.pendingByToolCall.set(event.toolCallId, ids);
 	});
+
 
 	api.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "ask") return;
