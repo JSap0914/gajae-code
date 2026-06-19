@@ -128,16 +128,19 @@ Reasons: `already_answered`, `unknown_action`, `invalid_answer`,
 Optional `idempotencyKey` makes retries safe: the same key + same body re-acks;
 the same key + different body is rejected with `idempotency_conflict`.
 
-## Answer semantics: unattended vs interactive
+## Answer semantics
 
-- **Unattended / RPC mode:** a reply resolves the real workflow-gate, so a remote
-  answer genuinely drives the session. The first valid reply wins; later replies
-  get `already_answered`.
-- **Interactive / TUI mode:** the local CLI ask path stays authoritative and
-  untouched. Asks are broadcast **notify-only**; a remote `reply` is rejected
-  with `resolver_unavailable` (never a false `action_resolved`). When the user
-  answers locally, the server broadcasts `action_resolved` with
-  `resolvedBy: "local"` and the action becomes non-repliable.
+A remote reply answers a pending ask in **both** modes — RPC is not required:
+
+- **Interactive / TUI mode:** the ask tool races the local selector against the
+  remote reply (first valid answer wins). If you tap a button in the client, the
+  ask resolves with that option; if you answer locally, the client receives
+  `action_resolved` (`resolvedBy: "local"`) and the action becomes non-repliable.
+- **Unattended / RPC mode:** the reply resolves the real workflow-gate, driving
+  the session the same way a local answer would.
+
+In both modes the first valid reply wins; later replies get `already_answered`.
+Idle pings are notify-only.
 
 ## Minimal client example
 

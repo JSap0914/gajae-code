@@ -234,7 +234,8 @@ import {
 	type DiscoverableTool,
 	type DiscoverableToolSearchIndex,
 } from "../tool-discovery/tool-index";
-import type { ToolSession } from "../tools";
+import type { AskAnswerSource, ToolSession } from "../tools";
+import { getAskAnswerSource as getAskAnswerSourceFromRegistry } from "../tools/ask-answer-registry";
 import { AskTool } from "../tools/ask";
 import { assertEditableFile } from "../tools/auto-generated-guard";
 import { releaseTabsForOwner } from "../tools/browser/tab-supervisor";
@@ -4390,6 +4391,10 @@ export class AgentSession {
 
 	getWorkflowGateEmitter(): WorkflowGateEmitter | undefined {
 		return this.#workflowGateEmitter;
+	}
+
+	getAskAnswerSource(): AskAnswerSource | undefined {
+		return getAskAnswerSourceFromRegistry(this.sessionId);
 	}
 
 	setWorkflowGateEmitter(emitter: WorkflowGateEmitter | undefined): void {
