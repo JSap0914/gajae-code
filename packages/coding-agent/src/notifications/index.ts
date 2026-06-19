@@ -36,7 +36,10 @@ interface SessionRuntime {
 }
 
 /** Map a client answer (JSON `ReplyAnswer`) to the workflow-gate answer shape. */
-function mapAnswerToGate(answerJson: string, options: string[]): { selected: string[]; other?: boolean; custom?: string } {
+function mapAnswerToGate(
+	answerJson: string,
+	options: string[],
+): { selected: string[]; other?: boolean; custom?: string } {
 	let answer: unknown;
 	try {
 		answer = JSON.parse(answerJson);
@@ -176,7 +179,6 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		}
 		if (ids.length > 0) rt.pendingByToolCall.set(event.toolCallId, ids);
 	});
-
 
 	api.on("tool_result", (event, ctx) => {
 		if (event.toolName !== "ask") return;

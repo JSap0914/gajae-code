@@ -6,8 +6,8 @@ import type { CredentialDisabledEvent, ImageContent, Model, ProviderResponseMeta
 import type { KeyId } from "@gajae-code/tui";
 import { logger } from "@gajae-code/utils";
 import type { ModelRegistry } from "../../config/model-registry";
-import { type Theme, theme } from "../../modes/theme/theme";
 import type { WorkflowGateEmitter } from "../../modes/shared/agent-wire/unattended-session";
+import { type Theme, theme } from "../../modes/theme/theme";
 import type { SessionManager } from "../../session/session-manager";
 import type {
 	AfterProviderResponseEvent,
