@@ -298,3 +298,21 @@ test("daemon registers the /answer command menu and drops stale rpc commands", a
 	expect(cmds).not.toContain("attach");
 	expect(cmds).not.toContain("detach");
 });
+
+test("ensureTelegramDaemonRunning spawns the daemon subcommand with owner-id and agent-dir", async () => {
+	const agentDir = tempAgentDir();
+	const s = setPrivateAgentDir(settings(agentDir), agentDir);
+	let captured: { command: string; args: string[] } | undefined;
+	const res = await ensureTelegramDaemonRunning(
+		{ settings: s, cwd: path.join(agentDir, "cwd"), sessionId: "s1" },
+		{ spawn: (command, args) => ((captured = { command, args }), { unref() {} }), pidAlive: () => true, pid: 111 },
+	);
+	expect(res).toBe("owner_spawned");
+	expect(captured).toBeTruthy();
+	expect(captured!.args).toContain("notify");
+	expect(captured!.args).toContain("daemon-internal");
+	expect(captured!.args).toContain("--owner-id");
+	const ai = captured!.args.indexOf("--agent-dir");
+	expect(ai).toBeGreaterThanOrEqual(0);
+	expect(captured!.args[ai + 1]).toBe(agentDir);
+});

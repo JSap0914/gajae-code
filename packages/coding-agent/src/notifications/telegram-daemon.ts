@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { spawn as childProcessSpawn } from "node:child_process";
 import * as path from "node:path";
 import { Settings } from "../config/settings";
 import { withFileLock } from "../config/file-lock";
@@ -262,6 +263,13 @@ function defaultPidAlive(pid: number): boolean {
 	}
 }
 
+function defaultDaemonSpawn(command: string, args: string[], opts: { detached: boolean; stdio: "ignore" }): SpawnResult {
+	const child = childProcessSpawn(command, args, { detached: opts.detached, stdio: opts.stdio });
+	// Best-effort autostart: a spawn failure must never crash the host session.
+	child.on("error", () => undefined);
+	return { unref: () => child.unref() };
+}
+
 export async function ensureTelegramDaemonRunning(
 	input: { settings: Settings; cwd: string; sessionId: string },
 	deps: TelegramDaemonDeps = {},
@@ -282,10 +290,23 @@ export async function ensureTelegramDaemonRunning(
 		randomId: deps.randomId,
 	});
 	if (!ownership.acquired) return "attached";
-	const child = deps.spawn?.(deps.execPath ?? process.execPath, ["notify", "daemon-internal", "--owner-id", ownership.ownerId!], {
-		detached: true,
-		stdio: "ignore",
-	});
+	const execPath = deps.execPath ?? process.execPath;
+	// Source mode (bun/node) needs the entry script prepended; a compiled single-file
+	// binary (basename gjc/etc.) self-spawns its own subcommand directly.
+	const base = path.basename(execPath).toLowerCase();
+	const fromSource = base === "bun" || base === "node" || base.startsWith("bun") || base.startsWith("node");
+	const mainScript = fromSource && typeof Bun !== "undefined" ? (Bun as unknown as { main?: string }).main : undefined;
+	const args = [
+		...(mainScript ? [mainScript] : []),
+		"notify",
+		"daemon-internal",
+		"--owner-id",
+		ownership.ownerId!,
+		"--agent-dir",
+		input.settings.getAgentDir(),
+	];
+	const spawnImpl = deps.spawn ?? defaultDaemonSpawn;
+	const child = spawnImpl(execPath, args, { detached: true, stdio: "ignore" });
 	child?.unref?.();
 	return "owner_spawned";
 }
