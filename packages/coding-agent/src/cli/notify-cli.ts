@@ -15,6 +15,9 @@ export interface NotifyCommandArgs {
 	action: NotifyAction;
 	smoke?: boolean;
 	rawArgs: string[];
+	token?: string;
+	chatId?: string;
+	redact?: boolean;
 }
 
 export interface NotifyCommandDeps {
@@ -24,6 +27,8 @@ export interface NotifyCommandDeps {
 	setupToken?: string;
 	pollTimeoutMs?: number;
 	pollIntervalMs?: number;
+	setupChatId?: string;
+	setupRedact?: boolean;
 }
 
 interface TelegramApiResponse<T> {
@@ -53,7 +58,18 @@ export function parseNotifyArgs(args: string[]): NotifyCommandArgs | undefined {
 
 	const action = args[1];
 	if (action === "setup" || action === "status") {
-		return { action, rawArgs: args.slice(2) };
+		const rest = args.slice(2);
+		const flag = (name: string): string | undefined => {
+			const i = rest.indexOf(name);
+			return i >= 0 ? rest[i + 1] : undefined;
+		};
+		return {
+			action,
+			rawArgs: rest,
+			token: flag("--token"),
+			chatId: flag("--chat-id"),
+			redact: rest.includes("--redact"),
+		};
 	}
 	if (action === "daemon-internal") {
 		return {
@@ -69,7 +85,12 @@ export function parseNotifyArgs(args: string[]): NotifyCommandArgs | undefined {
 export async function runNotifyCommand(cmd: NotifyCommandArgs, deps: NotifyCommandDeps = {}): Promise<void> {
 	switch (cmd.action) {
 		case "setup":
-			await runSetup(deps);
+			await runSetup({
+				...deps,
+				setupToken: deps.setupToken ?? cmd.token,
+				setupChatId: deps.setupChatId ?? cmd.chatId,
+				setupRedact: deps.setupRedact ?? cmd.redact,
+			});
 			return;
 		case "status":
 			await runStatus(deps);
@@ -102,17 +123,24 @@ async function runSetup(deps: NotifyCommandDeps): Promise<void> {
 	await callTelegram(fetchImpl, apiBase, token, "getMe", {});
 	process.stdout.write("Token validated. Message your bot now from the private Telegram chat to pair notifications.\n");
 
-	const stale = await getUpdates(fetchImpl, apiBase, token, { timeout: 0, allowed_updates: ["message"] });
-	let offset = nextOffset(stale);
-	const chatId = await waitForPrivateChat(fetchImpl, apiBase, token, {
-		offset,
-		pollTimeoutMs: deps.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS,
-		pollIntervalMs: deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
-	});
+	let chatId: string;
+	if (deps.setupChatId && deps.setupChatId.trim()) {
+		chatId = deps.setupChatId.trim();
+		process.stdout.write(`Using provided chat id ${chatId} (non-interactive).\n`);
+	} else {
+		const stale = await getUpdates(fetchImpl, apiBase, token, { timeout: 0, allowed_updates: ["message"] });
+		const offset = nextOffset(stale);
+		chatId = await waitForPrivateChat(fetchImpl, apiBase, token, {
+			offset,
+			pollTimeoutMs: deps.pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS,
+			pollIntervalMs: deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+		});
+	}
 
 	settings.set("notifications.telegram.botToken", token);
 	settings.set("notifications.telegram.chatId", chatId);
 	settings.set("notifications.enabled", true);
+	if (deps.setupRedact) settings.set("notifications.redact", true);
 	await settings.flush();
 
 	process.stdout.write(`Notifications enabled. botToken=${maskToken(token)} chatId=${chatId}\n`);
@@ -225,6 +253,7 @@ export function printNotifyHelp(): void {
 
 ${chalk.bold("Usage:")}
   ${APP_NAME} notify setup
+  ${APP_NAME} notify setup --token <botToken> --chat-id <chatId> [--redact]
   ${APP_NAME} notify status
 
 ${chalk.bold("Subcommands:")}
@@ -233,6 +262,7 @@ ${chalk.bold("Subcommands:")}
 
 ${chalk.bold("Examples:")}
   ${APP_NAME} notify setup
+  ${APP_NAME} notify setup --token <botToken> --chat-id <chatId> [--redact]
   ${APP_NAME} notify status
 `);
 }

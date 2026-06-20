@@ -49,7 +49,7 @@ const token = "1234:super-secret-token";
 describe("notify setup cli", () => {
 	test("parseNotifyArgs recognizes notify subcommands", () => {
 		expect(parseNotifyArgs(["shell"])).toBeUndefined();
-		expect(parseNotifyArgs(["notify", "setup"])).toEqual({ action: "setup", rawArgs: [] });
+		expect(parseNotifyArgs(["notify", "setup"])).toEqual({ action: "setup", rawArgs: [], token: undefined, chatId: undefined, redact: false });
 		expect(parseNotifyArgs(["notify", "daemon-internal", "--smoke"])).toEqual({
 			action: "daemon-internal",
 			smoke: true,
@@ -161,4 +161,24 @@ describe("notify setup cli", () => {
 		expect(stdout).toContain("redact: true");
 		expect(stdout).not.toContain(token);
 	});
+});
+
+test("non-interactive setup with --token and --chat-id writes config without polling", async () => {
+	const settings = Settings.isolated({});
+	let getUpdatesCalls = 0;
+	const fetchImpl = (async (url: any) => {
+		const u = String(url);
+		if (u.includes("/getMe")) return new Response(JSON.stringify({ ok: true, result: { id: 1, is_bot: true } }), { headers: { "content-type": "application/json" } });
+		if (u.includes("/getUpdates")) { getUpdatesCalls++; return new Response(JSON.stringify({ ok: true, result: [] }), { headers: { "content-type": "application/json" } }); }
+		return new Response(JSON.stringify({ ok: true, result: {} }), { headers: { "content-type": "application/json" } });
+	}) as any;
+	const cmd = parseNotifyArgs(["notify", "setup", "--token", "123:abc", "--chat-id", "999", "--redact"]) ;
+	expect(cmd).toBeTruthy();
+	await runNotifyCommand(cmd!, { settings, fetchImpl, apiBase: "https://api.telegram.org" });
+	const cfg = getNotificationConfig(settings);
+	expect(cfg.enabled).toBe(true);
+	expect(cfg.chatId).toBe("999");
+	expect(cfg.redact).toBe(true);
+	expect(cfg.botToken).toBe("123:abc");
+	expect(getUpdatesCalls).toBe(0);
 });
