@@ -478,9 +478,24 @@ export class TelegramNotificationDaemon {
 		return body.result?.length ?? 0;
 	}
 
+
+	/** Sync the bot's Telegram command menu to what the daemon actually handles. */
+	async registerBotCommands(): Promise<void> {
+		try {
+			await this.botApi.call("setMyCommands", {
+				commands: [
+					{ command: "answer", description: "Reply to a pending question: /answer <sessionId> [actionId] <reply>" },
+				],
+			});
+		} catch {
+			// Best-effort: a failed command-menu sync must never stop the daemon.
+		}
+	}
+
 	async run(): Promise<void> {
 		this.running = await renewDaemonHeartbeat({ settings: this.opts.settings, ownerId: this.opts.ownerId, fs: this.fsImpl, now: this.opts.now, pid: this.opts.pid ?? process.pid });
 		if (!this.running) return;
+		await this.registerBotCommands();
 		await this.loadAliases();
 		await this.scanRoots();
 		let idleSince = (this.opts.now ?? Date.now)();

@@ -285,3 +285,16 @@ describe("telegram daemon", () => {
 		expect(fs.existsSync(daemonPaths(agentDir).lock)).toBe(false);
 	});
 });
+
+test("daemon registers the /answer command menu and drops stale rpc commands", async () => {
+	const s = settings(tempAgentDir());
+	const bot = new FakeBotApi();
+	const daemon = new TelegramNotificationDaemon({ settings: s, ownerId: "owner", botToken: "tok", chatId: "42", botApi: bot });
+	await daemon.registerBotCommands();
+	const call = bot.calls.find((c: any) => c.method === "setMyCommands");
+	expect(call).toBeTruthy();
+	const cmds = (call!.body.commands as Array<{ command: string }>).map(c => c.command);
+	expect(cmds).toContain("answer");
+	expect(cmds).not.toContain("attach");
+	expect(cmds).not.toContain("detach");
+});
