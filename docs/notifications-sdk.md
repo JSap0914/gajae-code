@@ -2,15 +2,18 @@
 
 A small, transport-agnostic way to get **action-needed** signals out of a GJC
 session and deliver **replies** back — without scraping the terminal and without
-the depth of the RPC / Coordinator / Bridge surfaces. You build your own
-Discord / Telegram / Slack client against a tiny WebSocket JSON protocol; no
-upstream changes are required.
+the depth of the RPC / Coordinator / Bridge surfaces.
 
-> Status: the Rust core (`crates/gjc-notifications`) is implemented — the wire
-> protocol, action lifecycle, loopback WebSocket server, and endpoint discovery
-> file. The in-session TypeScript extension that wires GJC's `ask`/idle events to
-> this core, and a bundled Telegram reference client, are tracked as follow-up
-> work (see the PR description). This document is the stable client contract.
+The stable contract is deliberately generic: every running session exposes one
+loopback WebSocket endpoint, and integrations are user-written clients that
+connect to that endpoint. Telegram, Discord, Slack, mobile apps, and local tools
+all use the same JSON protocol. No upstream Rust, N-API, or wire-protocol change
+is required for a new integration.
+
+> Status: the Rust core (`crates/gjc-notifications`) provides the wire protocol,
+> action lifecycle, loopback WebSocket server, and endpoint discovery file. The
+> bundled Telegram daemon is a reference client layered on top of this SDK; it is
+> not the upstream topology.
 
 ## Architecture
 
@@ -25,8 +28,13 @@ GJC session (upstream)                          your client (anywhere)
 ```
 
 - **One endpoint per session.** Each session runs its own loopback WebSocket
-  server. There is no shared daemon, singleton, or chat↔session registry in
-  upstream; multiplexing many sessions into one bot is a client-side concern.
+  server. Upstream does not maintain a shared daemon, singleton, or
+  chat-to-session registry; multiplexing many sessions into one integration is a
+  client-side concern.
+- **Integrations are clients.** A client discovers endpoint files, connects to
+  one or more WebSockets, renders `action_needed`, and sends `reply` messages.
+- **Zero upstream change.** New transports do not require changes to
+  `crates/gjc-notifications` or the JSON protocol.
 - **Off unless configured.** No endpoint exists unless notifications are enabled
   and a token is present.
 - **tmux-agnostic.** The endpoint behaves identically with or without tmux.
@@ -88,8 +96,8 @@ JSON text frames. Field names are `camelCase`; the `type` discriminator is
   "sessionId": "sess-1", "summary": "finished refactor; awaiting next step" }
 ```
 
-- `kind: "ask"` is answerable **only in unattended/RPC mode** (see below). The
-  `id` is the real workflow-gate id.
+- `kind: "ask"` is answerable in both interactive/TUI and unattended/RPC modes.
+  The `id` is the real workflow-gate id.
 - `kind: "idle"` is notify-only and ephemeral (not replayed to clients that
   connect later).
 
@@ -170,21 +178,93 @@ ws.on("message", (data) => {
 Swap `ws` for a Telegram bot's long-poll loop, a Discord gateway client, or a
 Slack socket-mode app — the contract above is all you implement.
 
-## Bundled Telegram reference CLI
+## Managed Telegram daemon (bundled reference client)
 
-A runnable example client ships with the repo. Start a session with notifications
-enabled, message your bot once, then bridge it:
+GJC also ships a managed Telegram reference client for the common phone-notify
+workflow. It remains a client of the generic SDK: it scans session discovery
+files, opens each session WebSocket, and routes Telegram replies back to the
+matching endpoint.
+
+### Setup and auto-connect
+
+Run the setup command once:
 
 ```sh
-# 1. in your repo, run a session (interactive or rpc) with notifications on
-GJC_NOTIFICATIONS=1 gjc
-
-# 2. in another terminal, bridge that session's endpoint to your Telegram bot
-bun run packages/coding-agent/src/notifications/telegram-cli.ts --bot-token "$BOT_TOKEN"
-#   --chat-id is auto-resolved (message the bot first); the newest endpoint file
-#   under .gjc/state/notifications/ is used unless --session-id/--endpoint-file is given.
+gjc notify setup
 ```
 
-The bot then DMs you each `action_needed` (ask questions get inline-keyboard
-buttons; idle pings are informational), and your tap / reply answers the ask in
-the session. Copy `telegram-reference.ts` as the template for Discord/Slack.
+The wizard validates the bot token with Telegram, waits for a private DM to the
+bot, and writes canonical global Settings under `config.yml` in the GJC agent
+directory. It enables:
+
+- `notifications.enabled`
+- `notifications.telegram.botToken`
+- `notifications.telegram.chatId`
+- `notifications.redact` (optional; default false)
+
+After setup, sessions auto-connect when notifications are enabled. Each session
+still publishes its own loopback endpoint; the daemon is only the Telegram-side
+multiplexer.
+
+### Singleton poller and trust model
+
+Telegram `getUpdates` allows only one active long-poll owner per bot token. The
+managed daemon enforces **one bot token = one getUpdates poller** with a local
+lock/state file under the agent directory. New sessions attach to the existing
+fresh daemon owner instead of starting another poller, preventing Telegram 409
+conflicts.
+
+The trust model is intentionally strict:
+
+- setup pairs exactly one private Telegram chat;
+- runtime accepts updates only from that paired chat id;
+- groups, supergroups, channels, and unpaired users never receive session names,
+  action ids, pending status, or configuration hints;
+- daemon state stores a token fingerprint, not the raw bot token.
+
+### Routing in shared chats
+
+A single paired chat can receive actions from multiple sessions. The daemon tags
+messages by session, stores compact callback aliases for inline buttons, and
+routes replies back to the exact session/action.
+
+Supported reply paths:
+
+- tap an inline button on an ask notification;
+- reply to the bot message in Telegram;
+- use `/answer <session-tag> <answer>` when a session tag is needed.
+
+Unknown, expired, or restart-unvalidated callback aliases fail closed: the daemon
+sends guidance and does not guess a target session or action.
+
+### Redaction
+
+`notifications.redact` strips sensitive ask/idle content before remote delivery.
+Ask option counts are preserved so index-based answers still resolve, but the
+question text, option labels, and idle summaries are not sent to Telegram.
+
+### Local `/notify`
+
+Inside a GJC session, `/notify` controls the current session only:
+
+- `/notify status` reports enabled/disabled state, daemon observation when known,
+  and redaction state without printing secrets;
+- `/notify off` disables the current session's notification endpoint and removes
+  its discovery record without mutating global Settings;
+- `/notify on` re-enables the current session when global setup is complete and
+  `GJC_NOTIFICATIONS=0` is not forcing opt-out.
+
+### Manual Telegram CLI is for debugging
+
+`packages/coding-agent/src/notifications/telegram-cli.ts` remains as a manual
+reference/debug client and template for other integrations. It is not the primary
+Telegram UX.
+
+```sh
+bun run packages/coding-agent/src/notifications/telegram-cli.ts --bot-token "$BOT_TOKEN"
+```
+
+By default it refuses to start when a fresh managed daemon already owns the same
+bot token for the same paired chat, because a second poller will cause Telegram
+409 conflicts. Use `--force` only for deliberate debugging when you have stopped
+or intentionally want to override the daemon guard.

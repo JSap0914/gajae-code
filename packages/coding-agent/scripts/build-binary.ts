@@ -11,6 +11,9 @@ const nativeDir = path.join(packageDir, "..", "natives", "native");
 // Listing the module here makes the absolute target path exist in the compiled
 // bunfs.
 const nativeTokenizerEntrypoint = "../natives/native/index.js";
+// Hidden notify daemon CLI is loaded through a dynamic import from notify-cli;
+// list it explicitly so Bun standalone keeps `gjc notify daemon-internal` usable.
+const telegramDaemonEntrypoint = "./src/notifications/telegram-daemon-cli.ts";
 
 function shouldAdhocSignDarwinBinary(): boolean {
 	return process.platform === "darwin";
@@ -61,6 +64,7 @@ async function main(): Promise<void> {
 					"--root",
 					"../..",
 					"./src/cli.ts",
+					telegramDaemonEntrypoint,
 					// Worker entrypoints. Bun's `--compile` discovers the literal in
 					// `new Worker("…", …)` at each spawn site, but only actually
 					// emits the worker into the bunfs root when it is listed here as

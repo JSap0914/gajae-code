@@ -40,6 +40,78 @@ export function decodeCallbackData(data: string): { id: string; index: number } 
 	return { index: Number(m[1]), id: m[2]! };
 }
 
+export interface CallbackRoute {
+	sessionId: string;
+	actionId: string;
+	answer: number | string;
+}
+
+export interface SerializedAliasTable {
+	version: 1;
+	next: number;
+	routes: Record<string, CallbackRoute>;
+}
+
+export interface AliasTable {
+	put(route: CallbackRoute): string;
+	get(alias: string): CallbackRoute | undefined;
+	delete(alias: string): boolean;
+	serialize(): SerializedAliasTable;
+	load(json: unknown): void;
+	entries(): Array<[string, CallbackRoute]>;
+}
+
+function isCallbackRoute(value: unknown): value is CallbackRoute {
+	if (!value || typeof value !== "object") return false;
+	const route = value as Partial<CallbackRoute>;
+	return (
+		typeof route.sessionId === "string" &&
+		typeof route.actionId === "string" &&
+		(typeof route.answer === "string" || typeof route.answer === "number")
+	);
+}
+
+/** Create a compact, durable callback alias table. Serialized data contains routing ids only. */
+export function createAliasTable(): AliasTable {
+	let next = 1;
+	const routes = new Map<string, CallbackRoute>();
+	return {
+		put(route) {
+			let alias: string;
+			do {
+				alias = `a${(next++).toString(36)}`;
+			} while (routes.has(alias));
+			if (Buffer.byteLength(alias, "utf8") > 64) throw new Error("callback alias exceeded Telegram limit");
+			routes.set(alias, { ...route });
+			return alias;
+		},
+		get(alias) {
+			const route = routes.get(alias);
+			return route ? { ...route } : undefined;
+		},
+		delete(alias) {
+			return routes.delete(alias);
+		},
+		serialize() {
+			return { version: 1, next, routes: Object.fromEntries(routes.entries()) };
+		},
+		load(json) {
+			routes.clear();
+			const data = typeof json === "string" ? JSON.parse(json) : json;
+			if (!data || typeof data !== "object") return;
+			const obj = data as { next?: unknown; routes?: unknown };
+			if (typeof obj.next === "number" && Number.isFinite(obj.next) && obj.next > 0) next = Math.floor(obj.next);
+			if (!obj.routes || typeof obj.routes !== "object" || Array.isArray(obj.routes)) return;
+			for (const [alias, route] of Object.entries(obj.routes)) {
+				if (Buffer.byteLength(alias, "utf8") <= 64 && isCallbackRoute(route)) routes.set(alias, { ...route });
+			}
+		},
+		entries() {
+			return Array.from(routes.entries()).map(([alias, route]) => [alias, { ...route }]);
+		},
+	};
+}
+
 /** Render an `action_needed` payload into a Telegram message. */
 export function buildActionMessage(action: {
 	kind: "ask" | "idle";
@@ -89,6 +161,107 @@ export function telegramUpdateToReply(
 		return { type: "reply", id: latestPendingAskId, answer: u.message.text, token };
 	}
 	return null;
+}
+
+export type RouteDecision =
+	| ({ kind: "reply" } & CallbackRoute)
+	| { kind: "stale"; reason: string }
+	| { kind: "ignore" };
+
+export interface PendingAsk {
+	sessionId: string;
+	actionId: string;
+}
+
+export interface RouteInboundContext {
+	aliasTable: Pick<AliasTable, "get">;
+	messageRoutes: Map<string | number, CallbackRoute | Omit<CallbackRoute, "answer">>;
+	pendingBySession: (sessionId?: string) => PendingAsk[];
+	pairedChatId: string;
+}
+
+type TelegramUpdateShape = {
+	callback_query?: {
+		id?: unknown;
+		data?: unknown;
+		message?: { chat?: { id?: unknown }; message_id?: unknown };
+	};
+	message?: {
+		text?: unknown;
+		chat?: { id?: unknown };
+		message_id?: unknown;
+		reply_to_message?: { message_id?: unknown };
+	};
+};
+
+function updateChatId(update: TelegramUpdateShape): string | undefined {
+	const id = update.message?.chat?.id ?? update.callback_query?.message?.chat?.id;
+	return id === undefined || id === null ? undefined : String(id);
+}
+
+function routeWithAnswer(route: CallbackRoute | Omit<CallbackRoute, "answer">, answer: number | string): CallbackRoute {
+	return { sessionId: route.sessionId, actionId: route.actionId, answer };
+}
+
+function parseAnswerCommand(text: string): { sessionId: string; actionId?: string; answer: string } | undefined {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("/answer")) return undefined;
+	const parts = trimmed.split(/\s+/);
+	if (parts.length < 3) return undefined;
+	const sessionId = parts[1]!;
+	let actionId: string | undefined;
+	let answerStart = 2;
+	if (parts.length >= 4) {
+		actionId = parts[2]!;
+		answerStart = 3;
+	}
+	const answer = parts.slice(answerStart).join(" ");
+	if (!answer) return undefined;
+	return { sessionId, actionId, answer };
+}
+
+/** Route a Telegram update to a session/action without I/O. Fail closed under ambiguity. */
+export function routeInboundUpdate(update: unknown, ctx: RouteInboundContext): RouteDecision {
+	const u = update as TelegramUpdateShape;
+	if (updateChatId(u) !== String(ctx.pairedChatId)) return { kind: "ignore" };
+
+	const callbackData = u.callback_query?.data;
+	if (typeof callbackData === "string") {
+		const route = ctx.aliasTable.get(callbackData);
+		return route ? { kind: "reply", ...route } : { kind: "stale", reason: "unknown_alias" };
+	}
+
+	const text = typeof u.message?.text === "string" ? u.message.text : undefined;
+	const replyTo = u.message?.reply_to_message?.message_id;
+	if (replyTo !== undefined && text) {
+		const route = ctx.messageRoutes.get(String(replyTo)) ?? ctx.messageRoutes.get(Number(replyTo));
+		if (!route) return { kind: "stale", reason: "unknown_reply_message" };
+		return { kind: "reply", ...routeWithAnswer(route, text) };
+	}
+
+	if (text) {
+		const command = parseAnswerCommand(text);
+		if (command) {
+			const pending = ctx.pendingBySession(command.sessionId);
+			const match = command.actionId
+				? pending.find(item => item.actionId === command.actionId)
+				: pending.length === 1
+					? pending[0]
+					: undefined;
+			return match
+				? { kind: "reply", sessionId: match.sessionId, actionId: match.actionId, answer: command.answer }
+				: { kind: "stale", reason: "unresolvable_answer_command" };
+		}
+
+		const allPending = ctx.pendingBySession(undefined);
+		if (allPending.length === 1) {
+			const [pending] = allPending;
+			return { kind: "reply", sessionId: pending!.sessionId, actionId: pending!.actionId, answer: text };
+		}
+		if (allPending.length > 1) return { kind: "stale", reason: "ambiguous_plain_text" };
+	}
+
+	return { kind: "ignore" };
 }
 
 /** Read `{url, token}` from an endpoint discovery file. */

@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { asksFromAskInput, idleDedupeKey, summaryFromMessage, truncate } from "../src/notifications/helpers";
+import {
+	asksFromAskInput,
+	idleDedupeKey,
+	notificationActionPayload,
+	summaryFromMessage,
+	truncate,
+} from "../src/notifications/helpers";
 
 describe("notifications helpers", () => {
 	test("truncate keeps short strings and ellipsizes long ones", () => {
@@ -59,5 +65,27 @@ describe("notifications helpers", () => {
 		expect(out).toBeDefined();
 		expect(out?.length).toBe(280);
 		expect(out?.endsWith("\u2026")).toBe(true);
+	});
+
+	test("notificationActionPayload delegates redaction while preserving option count", () => {
+		const ask = notificationActionPayload(
+			{
+				id: "ask-1",
+				kind: "ask",
+				sessionId: "session-secret",
+				question: "Deploy prod with secret TOKEN?",
+				options: ["Deploy prod", "Cancel"],
+			},
+			{ redact: true, sessionTag: "secret" },
+		);
+
+		expect(ask.question).not.toContain("TOKEN");
+		expect(ask.options).toEqual(["1", "2"]);
+
+		const idle = notificationActionPayload(
+			{ id: "idle-1", kind: "idle", sessionId: "session-secret", summary: "sensitive summary" },
+			{ redact: true, sessionTag: "secret" },
+		);
+		expect(idle.summary).toBeUndefined();
 	});
 });

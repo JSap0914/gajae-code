@@ -14,16 +14,26 @@
  * - `turn_end` -> `action_needed` (kind `idle`, deduped per turn).
  * - `session_shutdown` -> stop the server + deregister the answer source.
  *
- * Enable with `GJC_NOTIFICATIONS=1` (a token is generated) or `GJC_NOTIFICATIONS_TOKEN`.
+ * Enable with Settings notifications config, `GJC_NOTIFICATIONS=1` (a token is
+ * generated), or `GJC_NOTIFICATIONS_TOKEN`.
  */
 
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { NotificationServer } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
-import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions";
+import { Settings } from "../config/settings";
+import type { ExtensionCommandContext, ExtensionContext, ExtensionFactory } from "../extensibility/extensions";
 import { registerAskAnswerSource } from "../tools/ask-answer-registry";
-import { idleDedupeKey, summaryFromMessage } from "./helpers";
+import {
+	getNotificationConfig,
+	isGloballyConfigured,
+	isSessionNotificationsEnabled,
+	sessionTag,
+	type NotificationConfig,
+} from "./config";
+import { idleDedupeKey, notificationActionPayload, summaryFromMessage } from "./helpers";
+import { ensureTelegramDaemonRunning } from "./telegram-daemon";
 
 interface PendingInteractiveAsk {
 	resolve: (label: string | undefined) => void;
@@ -37,10 +47,33 @@ interface SessionRuntime {
 	pendingInteractive: Map<string, PendingInteractiveAsk>;
 	/** Deregisters this session's ask answer source. */
 	disposeAnswerSource: () => void;
+	redact: boolean;
+	sessionTag: string;
 }
+
+interface ResolvedSettings {
+	settings: Settings | undefined;
+	cfg: NotificationConfig;
+	settingsAvailable: boolean;
+}
+
+const defaultConfig: NotificationConfig = {
+	enabled: false,
+	redact: false,
+	idleTimeoutMs: 60_000,
+};
 
 export function notificationsEnabled(): boolean {
 	return process.env.GJC_NOTIFICATIONS === "1" || Boolean(process.env.GJC_NOTIFICATIONS_TOKEN);
+}
+
+function resolveSettings(): ResolvedSettings {
+	try {
+		const settings = Settings.instance;
+		return { settings, cfg: getNotificationConfig(settings), settingsAvailable: true };
+	} catch {
+		return { settings: undefined, cfg: defaultConfig, settingsAvailable: false };
+	}
 }
 
 function resolveToken(): string {
@@ -98,12 +131,36 @@ function mapAnswerToGate(
 
 export const createNotificationsExtension: ExtensionFactory = api => {
 	const runtimes = new Map<string, SessionRuntime>();
+	const disabledSessions = new Set<string>();
 	const sessionId = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 
-	api.on("session_start", async (_event, ctx) => {
-		if (!notificationsEnabled()) return;
+	function stopSession(id: string): boolean {
+		const rt = runtimes.get(id);
+		if (!rt) return false;
+		runtimes.delete(id);
+		try {
+			rt.disposeAnswerSource();
+		} catch {}
+		// Resolve any still-pending interactive asks so the ask tool is not left hanging.
+		for (const pending of rt.pendingInteractive.values()) pending.resolve(undefined);
+		rt.pendingInteractive.clear();
+		try {
+			rt.server.stop();
+		} catch (e) {
+			logger.warn(`notifications: stop failed: ${String(e)}`);
+		}
+		return true;
+	}
+
+	function isEnabledForSession(id: string, cfg: NotificationConfig): boolean {
+		return isSessionNotificationsEnabled({ cfg, env: process.env, sessionDisabled: disabledSessions.has(id) });
+	}
+
+	async function startSession(ctx: ExtensionContext): Promise<"started" | "already" | "disabled" | "failed"> {
 		const id = sessionId(ctx);
-		if (runtimes.has(id)) return;
+		const { settings, cfg, settingsAvailable } = resolveSettings();
+		if (!isEnabledForSession(id, cfg)) return "disabled";
+		if (runtimes.has(id)) return "already";
 
 		const stateRoot = path.join(ctx.cwd, ".gjc", "state");
 		const gate = ctx.workflowGate;
@@ -113,6 +170,8 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 			typeof gate.resolveGate === "function";
 		const gateOptions = new Map<string, string[]>();
 		const pendingInteractive = new Map<string, PendingInteractiveAsk>();
+		const tag = sessionTag(id);
+		const redact = cfg.redact;
 
 		// The SDK can always answer now (interactive via the answer source, or the
 		// unattended gate), so the endpoint advertises a resolver.
@@ -165,7 +224,12 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 					const askId = `ask:${crypto.randomUUID()}`;
 					try {
 						server.registerAsk(
-							JSON.stringify({ id: askId, kind: "ask", sessionId: id, question, options }),
+							JSON.stringify(
+								notificationActionPayload(
+									{ id: askId, kind: "ask", sessionId: id, question, options },
+									{ redact, sessionTag: tag },
+								),
+							),
 							true,
 						);
 					} catch (e) {
@@ -186,8 +250,16 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 				},
 			});
 
-			runtimes.set(id, { server, notifiedIdleTurns: new Set(), pendingInteractive, disposeAnswerSource });
+			runtimes.set(id, { server, notifiedIdleTurns: new Set(), pendingInteractive, disposeAnswerSource, redact, sessionTag: tag });
 			logger.info(`notifications: serving session ${id} at ${endpoint.url} (unattended=${unattended})`);
+
+			if (settingsAvailable && settings && isGloballyConfigured(cfg)) {
+				try {
+					await ensureTelegramDaemonRunning({ settings, cwd: ctx.cwd, sessionId: id });
+				} catch (e) {
+					logger.warn(`notifications: failed to ensure Telegram daemon: ${String(e)}`);
+				}
+			}
 
 			// Unattended: a real ask emits a workflow gate; register it repliable by gate_id.
 			if (unattended && gate?.onGateEmitted) {
@@ -201,7 +273,12 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 						"Question";
 					try {
 						server.registerAsk(
-							JSON.stringify({ id: g.gate_id, kind: "ask", sessionId: id, question, options }),
+							JSON.stringify(
+								notificationActionPayload(
+									{ id: g.gate_id, kind: "ask", sessionId: id, question, options },
+									{ redact, sessionTag: tag },
+								),
+							),
 							true,
 						);
 					} catch (e) {
@@ -209,9 +286,73 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 					}
 				});
 			}
+			return "started";
 		} catch (e) {
 			logger.warn(`notifications: failed to start server: ${String(e)}`);
+			return "failed";
 		}
+	}
+
+	api.registerCommand("notify", {
+		description: "Control notifications for this session (on, off, status).",
+		async handler(args: string, ctx: ExtensionCommandContext): Promise<void> {
+			const id = sessionId(ctx);
+			const command = args.trim().split(/\s+/, 1)[0]?.toLowerCase() || "status";
+			const resolved = resolveSettings();
+			const enabledWithoutLocalOff = isSessionNotificationsEnabled({
+				cfg: resolved.cfg,
+				env: process.env,
+				sessionDisabled: false,
+			});
+
+			if (command === "off") {
+				disabledSessions.add(id);
+				const stopped = stopSession(id);
+				ctx.ui.notify(stopped ? "Notifications disabled for this session." : "Notifications already disabled for this session.", "info");
+				return;
+			}
+
+			if (command === "on") {
+				if (process.env.GJC_NOTIFICATIONS === "0") {
+					ctx.ui.notify("Notifications remain disabled: GJC_NOTIFICATIONS=0 is an authoritative opt-out.", "warning");
+					return;
+				}
+				if (!enabledWithoutLocalOff) {
+					ctx.ui.notify("Notifications are not configured. Run `gjc notify setup` or set GJC_NOTIFICATIONS=1.", "warning");
+					return;
+				}
+				disabledSessions.delete(id);
+				const result = await startSession(ctx);
+				ctx.ui.notify(
+					result === "started"
+						? "Notifications enabled for this session."
+						: result === "already"
+							? "Notifications already enabled for this session."
+							: result === "failed"
+								? "Notifications failed to start for this session."
+								: "Notifications are not configured. Run `gjc notify setup` or set GJC_NOTIFICATIONS=1.",
+					result === "failed" ? "error" : result === "disabled" ? "warning" : "info",
+				);
+				return;
+			}
+
+			if (command !== "status") {
+				ctx.ui.notify("Usage: /notify status | /notify on | /notify off", "warning");
+				return;
+			}
+
+			const running = runtimes.has(id);
+			const locallyDisabled = disabledSessions.has(id);
+			const enabled = isEnabledForSession(id, resolved.cfg);
+			ctx.ui.notify(
+				`Notifications ${running ? "running" : enabled ? "enabled" : "disabled"} for this session; redaction ${resolved.cfg.redact ? "on" : "off"}${locallyDisabled ? "; locally off" : ""}.`,
+				"info",
+			);
+		},
+	});
+
+	api.on("session_start", async (_event, ctx) => {
+		await startSession(ctx);
 	});
 
 	api.on("turn_end", (event, ctx) => {
@@ -223,12 +364,17 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 		rt.notifiedIdleTurns.add(key);
 		try {
 			rt.server.noteIdle(
-				JSON.stringify({
-					id: `idle:${key}`,
-					kind: "idle",
-					sessionId: id,
-					summary: summaryFromMessage(event.message),
-				}),
+				JSON.stringify(
+					notificationActionPayload(
+						{
+							id: `idle:${key}`,
+							kind: "idle",
+							sessionId: id,
+							summary: summaryFromMessage(event.message),
+						},
+						{ redact: rt.redact, sessionTag: rt.sessionTag },
+					),
+				),
 			);
 		} catch (e) {
 			logger.warn(`notifications: noteIdle failed: ${String(e)}`);
@@ -236,20 +382,6 @@ export const createNotificationsExtension: ExtensionFactory = api => {
 	});
 
 	api.on("session_shutdown", (_event, ctx) => {
-		const id = sessionId(ctx);
-		const rt = runtimes.get(id);
-		if (!rt) return;
-		runtimes.delete(id);
-		try {
-			rt.disposeAnswerSource();
-		} catch {}
-		// Resolve any still-pending interactive asks so the ask tool is not left hanging.
-		for (const pending of rt.pendingInteractive.values()) pending.resolve(undefined);
-		rt.pendingInteractive.clear();
-		try {
-			rt.server.stop();
-		} catch (e) {
-			logger.warn(`notifications: stop failed: ${String(e)}`);
-		}
+		stopSession(sessionId(ctx));
 	});
 };

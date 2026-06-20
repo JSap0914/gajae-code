@@ -5,6 +5,8 @@
  * dedupe keys) is unit-testable without a live session or the native server.
  */
 
+import { buildRedactedAction, type RedactableAction } from "./config";
+
 /** A pending ask derived from an `ask` tool call. */
 export interface PendingAsk {
 	/** Action id: `${toolCallId}:${questionId}`. */
@@ -51,6 +53,14 @@ export function asksFromAskInput(toolCallId: string, input: unknown): PendingAsk
 		asks.push({ id: `${toolCallId}:${qid}`, question, options });
 	}
 	return asks;
+}
+
+/** Prepare an action JSON payload for remote notification delivery. */
+export function notificationActionPayload<T extends RedactableAction>(
+	action: T,
+	opts: { redact: boolean; sessionTag: string },
+): RedactableAction {
+	return buildRedactedAction(action, opts);
 }
 
 /** Extract a plain-text summary from an agent message's content, if any. */

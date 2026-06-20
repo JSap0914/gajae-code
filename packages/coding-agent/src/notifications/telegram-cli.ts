@@ -19,6 +19,9 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils";
+import { tokenFingerprint } from "./config";
+import { daemonPaths, isFreshLiveOwner, type DaemonState } from "./telegram-daemon";
 import { runTelegramReferenceClient } from "./telegram-reference";
 
 interface CliArgs {
@@ -28,10 +31,11 @@ interface CliArgs {
 	sessionId?: string;
 	repo: string;
 	apiBase?: string;
+	force: boolean;
 }
 
 function parseArgs(argv: string[]): CliArgs {
-	const args: CliArgs = { repo: process.cwd() };
+	const args: CliArgs = { repo: process.cwd(), force: false };
 	for (let i = 0; i < argv.length; i++) {
 		const next = () => argv[++i];
 		switch (argv[i]) {
@@ -52,6 +56,9 @@ function parseArgs(argv: string[]): CliArgs {
 				break;
 			case "--api-base":
 				args.apiBase = next();
+				break;
+			case "--force":
+				args.force = true;
 				break;
 			case "-h":
 			case "--help":
@@ -75,6 +82,7 @@ function printHelpAndExit(): never {
 			"  --session-id <id>       Resolve <repo>/.gjc/state/notifications/<id>.json",
 			"  --repo <dir>            Repo root for endpoint discovery (default: cwd)",
 			"  --api-base <url>        Telegram API base (default: https://api.telegram.org)",
+			"  --force                 Bypass active daemon guard (debug only; may cause Telegram 409 conflicts)",
 			"",
 		].join("\n"),
 	);
@@ -115,6 +123,36 @@ async function resolveChatId(botToken: string, apiBase: string): Promise<string>
 	throw new Error("could not resolve a chat id; send the bot a message first");
 }
 
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+function readDaemonState(): DaemonState | undefined {
+	try {
+		const raw = fs.readFileSync(daemonPaths(getAgentDir()).state, "utf8");
+		return JSON.parse(raw) as DaemonState;
+	} catch {
+		return undefined;
+	}
+}
+
+function activeDaemonOwnsToken(input: { botToken: string; chatId: string }): boolean {
+	const state = readDaemonState();
+	if (!state) return false;
+	return isFreshLiveOwner({
+		state,
+		now: Date.now(),
+		tokenFingerprint: tokenFingerprint(input.botToken),
+		chatId: input.chatId,
+		pidAlive,
+	});
+}
+
 async function main(): Promise<void> {
 	const args = parseArgs(process.argv.slice(2));
 	const apiBase = args.apiBase ?? "https://api.telegram.org";
@@ -136,6 +174,12 @@ async function main(): Promise<void> {
 	}
 
 	const chatId = args.chatId ?? process.env.GJC_TG_CHAT_ID ?? (await resolveChatId(botToken, apiBase));
+	if (!args.force && activeDaemonOwnsToken({ botToken, chatId })) {
+		process.stderr.write(
+			"an active gjc notifications daemon already owns this bot token; running a second poller will cause Telegram 409 conflicts. Re-run with --force to override.\n",
+		);
+		process.exit(1);
+	}
 	process.stderr.write(`notifications: bridging ${endpointFile} <-> Telegram chat ${chatId}\n`);
 	await runTelegramReferenceClient({ botToken, chatId, endpointFile, apiBase });
 }

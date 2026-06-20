@@ -18,6 +18,7 @@ import { expect, test } from "bun:test";
 // built `packages/natives/native` (which CI rebuilds), so the e2e exercises the real core.
 import { NotificationServer } from "../../natives/native/index.js";
 import { runTelegramReferenceClient } from "../src/notifications/telegram-reference";
+import { notificationActionPayload } from "../src/notifications/helpers";
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 function jsonResponse(body: unknown): Response {
@@ -174,3 +175,62 @@ test("interactive ask answered remotely via answer source (no RPC)", async () =>
 	ws.close();
 	srv.stop();
 }, 30000);
+
+test("redacted ask frame hides raw text and numeric answer still maps to local option", async () => {
+	const stateRoot = `/tmp/notif-e2e-redact-${process.pid}-${Date.now()}`;
+	const srv = new NotificationServer("redact", "tok", stateRoot, true);
+	const options = ["Ship secret alpha", "Abort secret beta"];
+	let resolvedLabel: string | undefined;
+
+	srv.onReply((_err, reply) => {
+		if (!reply) return;
+		const idx = Number(JSON.parse(reply.answerJson));
+		resolvedLabel = options[idx];
+		srv.resolveClient(reply.id, reply.answerJson, reply.idempotencyKey ?? undefined);
+	});
+	const ep = await srv.start();
+	const ws = new WebSocket(`${ep.url}/?token=tok`);
+	let actionFrame: Record<string, unknown> | undefined;
+	let resolvedBroadcast = false;
+
+	await new Promise<void>((resolve, reject) => {
+		ws.addEventListener("open", () => resolve());
+		ws.addEventListener("error", () => reject(new Error("ws error")));
+	});
+	ws.addEventListener("message", ev => {
+		const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+		if (msg.type === "action_needed" && msg.kind === "ask") {
+			actionFrame = msg;
+			ws.send(JSON.stringify({ type: "reply", id: msg.id, answer: 0, token: "tok" }));
+		} else if (msg.type === "action_resolved") {
+			resolvedBroadcast = true;
+		}
+	});
+
+	srv.registerAsk(
+		JSON.stringify(
+			notificationActionPayload(
+				{
+					id: "redacted-ask-1",
+					kind: "ask",
+					sessionId: "session-sensitive-abcdef",
+					question: "Deploy secret project Alpha?",
+					options,
+				},
+				{ redact: true, sessionTag: "abcdef" },
+			),
+		),
+		true,
+	);
+
+	await waitFor(() => actionFrame !== undefined, 4000, "redacted action frame");
+	expect(String(actionFrame?.question)).not.toContain("Alpha");
+	expect(JSON.stringify(actionFrame)).not.toContain("Ship secret alpha");
+	expect(actionFrame?.options).toEqual(["1", "2"]);
+	await waitFor(() => resolvedBroadcast, 3000, "redacted action resolved");
+	expect(resolvedLabel).toBe("Ship secret alpha");
+
+	ws.close();
+	srv.stop();
+}, 30000);
+
